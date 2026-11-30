@@ -67,6 +67,6 @@ end
 
 export 
     IdentityScaler, MinMaxScaler, ZScoreScaler, 
-    fit_pipeline, scale_input, scale_output, scale,
+    fit_pipeline, scale_input, scale_output,
     scale_data, unscale_data,
     inverse_mean, inverse_variance

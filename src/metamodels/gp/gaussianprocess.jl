@@ -7,19 +7,23 @@ Stores training data, kernel/mean hyperparameters, and the trained posterior
 distribution. Must be fitted before predictions can be made.
 
 # Fields
-- `X::Matrix{Float64}`: Training inputs of shape `(n_samples, n_dims)`
-- `y::Vector{Float64}`: Training output of length `n_samples`
+- `X::Matrix{Float64}`: Training inputs of shape `(n_samples, n_dims)`, **scaled**
+- `y::Vector{Float64}`: Training output of length `n_samples`, **scaled**
 - `mean_type::AbstractGPMean`: Prior mean specification (e.g. `GPZeroMean()`)
 - `kernel_type::AbstractGPKernel`: Kernel specification (e.g. `GPMatern52()`)
+- `θ0::NamedTuple`: Initial hyperparameter values, without constraint wrappers
 - `θ::NamedTuple`: Current kernel hyperparameters
+- `θ_param::NamedTuple`: Initial hyperparameters *with* their constraints
+  (`bounded`/`positive`). It defines the unconstrained space `flat_θ` lives in and
+  is never overwritten, so `fit!` can build restart points from it.
 - `flat_θ::Vector{Float64}`: Flattened (unconstrained) form of `θ`, as used by Optim.jl
-- `posterior`: Trained GP posterior, or `nothing` if not yet fitted
+- `posterior`: Trained GP posterior (in scaled units), or `nothing` if not yet fitted
 - `y_symbol::Symbol`: Name of the output column in the original `DataFrame`
 - `x_names::Vector{Symbol}`: Names of the input columns, used for column-safe prediction
-- `scaler`::ScalingPipeline: Scaling applied to the data for better fitting
+- `scaler::ScalingPipeline`: Input/output scaling fitted on the raw training data
 - `unflatten`: Inverse of `value_flatten` - reconstructs a `NamedTuple` from a flat vector
-- `mean_prefit`, `kernel_prefit`: pre-fitted mean/kernel objects built at construction time
-- `mean_postfit`, `kernel_postfit`: Mean/kernel objects built at the optimised `θ`
+- `mean_prefit`, `kernel_prefit`: Mean/kernel objects built at the initial `θ`
+- `kernel_postfit`: Kernel object built at the optimised `θ` (in scaled units)
 - `learn_noise::Bool`: If `true`, observation noise σ² is included as a learnable
   hyperparameter; if `false`, a fixed adaptive jitter is used instead
 
@@ -35,6 +39,7 @@ mutable struct GaussianProcess <: UQModel
     kernel_type:: AbstractGPKernel
     θ0::NamedTuple
     θ::NamedTuple
+    θ_param::NamedTuple
     flat_θ::Vector{Float64}
 
     posterior::Union{AbstractGPs.PosteriorGP, Nothing}
@@ -45,18 +50,18 @@ mutable struct GaussianProcess <: UQModel
     unflatten
     mean_prefit
     kernel_prefit
-    mean_postfit
     kernel_postfit
     learn_noise::Bool
 end
 
 """
-    GaussianProcess(data, y_symbol; mean_type, kernel_type, θ, learn_noise)
+    GaussianProcess(data, y_symbol; mean_type, kernel_type, θ, learn_noise,
+                    input_scaler, output_scaler)
 
 Construct a `GaussianProcess` surrogate from a `DataFrame`.
 
-Extracts inputs `X` and output `y` from `data`, initialises hyperparameters,
-and prepares the model for training via `fit!`.
+Extracts inputs `X` and output `y` from `data`, scales them, initialises
+hyperparameters, and prepares the model for training via `fit!`.
 
 # Arguments
 - `data::DataFrame`: Training dataset containing both inputs and the output column
@@ -71,6 +76,13 @@ sensible defaults are inferred from `X` and `y`. Defaults to `nothing`
 - `learn_noise::Bool`: Whether to learn observation noise as a hyperparameter.
 Set to `true` for noisy simulators, `false` for deterministic ones. Defaults to `false`
 
+- `input_scaler::Type{<:AbstractScaler}`: Scaler applied to the inputs before fitting
+(and to every `Xnew` in `predict`). Defaults to `IdentityScaler` (no scaling).
+Note: CABO evaluates `gp.kernel_postfit` on raw inputs, so keep the default there.
+
+- `output_scaler::Type{<:AbstractScaler}`: Scaler applied to the output before fitting;
+predictions are converted back to raw units. Defaults to `ZScoreScaler`.
+
 # Returns
 - `GaussianProcess`: An unfitted model ready to be trained with `fit!(gp)`
 
@@ -79,6 +91,7 @@ Set to `true` for noisy simulators, `false` for deterministic ones. Defaults to 
 gp = GaussianProcess(train_df, :y)
 gp = GaussianProcess(train_df, :y; mean_type=GPZeroMean())
 gp = GaussianProcess(train_df, :y; kernel_type=GPSquaredExponential(), learn_noise=true)
+gp = GaussianProcess(train_df, :y; input_scaler=MinMaxScaler)
 ```
 
 # Notes
@@ -91,12 +104,11 @@ function GaussianProcess(
     mean_type::AbstractGPMean          = GPZeroMean(),
     kernel_type::AbstractGPKernel      = GPMatern52(),
     θ::Union{NamedTuple, Nothing}      = nothing,
-    learn_noise::Bool                  = false
+    learn_noise::Bool                  = false,
+    input_scaler::Type{<:AbstractScaler}  = IdentityScaler,
+    output_scaler::Type{<:AbstractScaler} = ZScoreScaler,
 )
 
-    input_scaler::Type{<:AbstractScaler} = IdentityScaler
-    output_scaler::Type{<:AbstractScaler} = ZScoreScaler
-    
     x_names = propertynames(data[:, Not(y_symbol)])
 
     X_raw   = Matrix{Float64}(data[:, x_names])
@@ -124,6 +136,7 @@ function GaussianProcess(
         kernel_type,
         θ0,
         θ,
+        θ,          # θ_param: kept with its constraints for building restart points
         flat_θ,
         nothing,
         y_symbol,
@@ -132,7 +145,6 @@ function GaussianProcess(
         unflatten,
         mean_prefit,
         kernel_prefit,
-        nothing,
         nothing,
         learn_noise
     )
@@ -143,10 +155,48 @@ end
 # Training
 # ============================================================
 
-# shared by fit! and refit!: minimise the NLML starting from
-# gp.flat_θ, keep the best result
+# ------------------------------------------------------------
+# Restart points (all in the unconstrained space of gp.unflatten)
+# ------------------------------------------------------------
 
-function _train!(gp::GaussianProcess; n_restarts::Int)
+# Copy of the parameter NamedTuple `θ` (possibly nested, e.g. composite kernels)
+# where every bounded `lengthscale` sits at fraction t ∈ (0, 1) of the log-range
+# between its own bounds. `found[]` is set to true if any lengthscale was replaced.
+function _with_lengthscale_at(θ::NamedTuple, t::Real, found::Ref{Bool})
+    vals = map(keys(θ), values(θ)) do k, v
+        if k === :lengthscale && v isa ParameterHandling.BoundedArray
+            found[] = true
+            lb, ub = v.lower_bound, v.upper_bound
+            l = exp(log(lb) + t * (log(ub) - log(lb)))
+            ParameterHandling.bounded(fill(l, size(v.unconstrained_value)), lb, ub)
+        elseif v isa NamedTuple
+            _with_lengthscale_at(v, t, found)
+        else
+            v
+        end
+    end
+    return NamedTuple{keys(θ)}(vals)
+end
+
+# n start points with the lengthscale(s) spread evenly on a log scale between
+# their bounds; the other hyperparameters keep their initial values. Returns an
+# empty vector if θ_param has no bounded lengthscale (e.g. a user-supplied θ).
+function _lengthscale_grid_starts(θ_param::NamedTuple, n::Int)
+    n < 1 && return Vector{Float64}[]
+    ts = range(0, 1; length=n + 2)[2:end-1]   # open interval: bounded() rejects the bounds
+    found = Ref(false)
+    starts = [first(value_flatten(_with_lengthscale_at(θ_param, t, found))) for t in ts]
+    return found[] ? starts : Vector{Float64}[]
+end
+
+# n random perturbations of `flat`, with a growing spread
+_perturbed_starts(flat::Vector{Float64}, n::Int) =
+    [flat .+ 0.5 * i .* randn(length(flat)) for i in 1:n]
+
+
+# shared by fit! and refit!: minimise the NLML from every start point,
+# keep the best result
+function _train!(gp::GaussianProcess, starts::Vector{Vector{Float64}})
     mean = build_mean(gp.mean_type, gp.X, gp.y)
     Xrows = RowVecs(gp.X)
     noise(θ) = gp.learn_noise ? θ.noise : 1e-8
@@ -162,10 +212,7 @@ function _train!(gp::GaussianProcess; n_restarts::Int)
         )
     ))
 
-    θ_start = gp.flat_θ   # unconstrained: set by the constructor, then by the previous fit
-
-    results = map(1:n_restarts) do i
-        start = i == 1 ? θ_start : θ_start .+ 0.5 * (i - 1) .* randn(length(θ_start))
+    results = map(enumerate(starts)) do (i, start)
         try
             Optim.optimize(nlml, grad!, start, LBFGS(), Optim.Options(show_trace=false); inplace=true)
         catch
@@ -193,7 +240,7 @@ Train the GP by minimizing the negative log marginal likelihood (NLML) over the 
 hyperparameters, then store the optimised posterior in `gp.posterior`.
 
 Optimisation is performed with L-BFGS using exact gradients via `Mooncake.jl`
-automatic differentiation, from 10 random restarts (see Notes).
+automatic differentiation, from `n_restarts` start points (see Notes).
 
 # Arguments
 - `gp::GaussianProcess`: An unfitted (or previously fitted) GP model. Modified in-place.
@@ -212,15 +259,23 @@ fit!(gp)
   - If `gp.learn_noise = true`: noise variance σ² is included in `θ` and optimised
   - If `gp.learn_noise = false`: noise is set to `1e-8` during hyperparameter
     optimisation (keeps the marginal-likelihood surface well-conditioned)
-- Runs 10 optimisation restarts (1 from the current `θ`, 9 from increasingly large
-  random perturbations of it) and keeps the lowest-NLML result. Use [`refit!`](@ref)
-  instead for subsequent adaptive-sampling updates - it warm-starts from the
-  current optimum with far fewer restarts, since the hyperparameters shouldn't
-  need to move far after adding one point.
+- Runs `n_restarts` optimisations (default 10) and keeps the lowest-NLML result:
+  one from the current `θ`, the others with the lengthscale(s) spread evenly on a
+  log scale between their bounds. The NLML often has a second minimum at a tiny
+  lengthscale; spreading the starts makes sure the smooth minimum is tried too.
+  If `θ` has no bounded lengthscale (e.g. a user-supplied `θ`), random
+  perturbations of the current `θ` are used instead.
+- Use [`refit!`](@ref) instead for subsequent adaptive-sampling updates - it
+  warm-starts from the current optimum with far fewer restarts, since the
+  hyperparameters shouldn't need to move far after adding one point.
 - Convergence is not guaranteed - check `gp.θ` for reasonable hyperparameter values
   if predictions look off
 """
-fit!(gp::GaussianProcess) = _train!(gp; n_restarts=10)
+function fit!(gp::GaussianProcess; n_restarts::Int = 10)
+    grid = _lengthscale_grid_starts(gp.θ_param, n_restarts - 1)
+    others = isempty(grid) ? _perturbed_starts(gp.flat_θ, n_restarts - 1) : grid
+    return _train!(gp, [[gp.flat_θ]; others])
+end
 
 
 """
@@ -229,8 +284,11 @@ fit!(gp::GaussianProcess) = _train!(gp; n_restarts=10)
 Append new training points and re-optimise hyperparameters, WARM-STARTING
 from `gp.θ` (the previous optimum) instead of restarting from scratch.
 
-It runs only 3 restarts from small perturbations of the current optimum, since the
-hyperparameters shouldn't need to move far after adding one point.
+It runs only 3 restarts (the current optimum and 2 random perturbations of it), since
+the hyperparameters shouldn't need to move far after adding one point.
+
+`X_new` and `y_new` are in raw units; they are scaled with the scaler fitted at
+construction. The lengthscale bounds also stay those computed at construction.
 
 # Arguments
 - `gp::GaussianProcess`: A previously fitted model. Modified in-place.
@@ -245,7 +303,7 @@ hyperparameters shouldn't need to move far after adding one point.
 function refit!(gp::GaussianProcess, X_new::AbstractMatrix{Float64}, y_new::AbstractVector{Float64})
     gp.X = vcat(gp.X, scale_input(gp.scaler, X_new))    # reuse the stored scaler, never fit a new one
     gp.y = vcat(gp.y, scale_output(gp.scaler, y_new))
-    return _train!(gp; n_restarts=3)
+    return _train!(gp, [[gp.flat_θ]; _perturbed_starts(gp.flat_θ, 2)])
 end
 
 """
@@ -300,8 +358,8 @@ function predict(
     n_samples::Int = 1,
 )
     gp.posterior === nothing && error("GP has not been trained yet. Call fit!(gp) first.")
-    Xrows = RowVecs(Xnew)
     s = gp.scaler
+    Xrows = RowVecs(scale_input(s, Xnew))   # the posterior lives in scaled units
 
     if mode === :mean
         # mean-only path: never forms the n×n posterior covariance
@@ -314,7 +372,7 @@ function predict(
 
     elseif mode === :mean_and_var
         μ, v = mean_and_var(gp.posterior, Xrows)
-        return inverse_mean(s, μ), inverse_variance(s, v)                          # (mean, STD) preserves existing convention
+        return inverse_mean(s, μ), inverse_variance(s, v)   # (mean, VARIANCE)
 
     elseif mode === :sample
         fp = gp.posterior(Xrows, 1e-8)                    # full joint covariance
@@ -391,7 +449,7 @@ function evaluate!(
     elseif mode === :mean_and_var
         μ, var = predict(gp, Xmat; mode=:mean_and_var)
         data[!, col_mean] = μ
-        data[!, col_var]  = var      # square back to variance for the "_var" column
+        data[!, col_var]  = var
 
     elseif mode === :sample
         samples = predict(gp, Xmat; mode=:sample, n_samples=n_samples)

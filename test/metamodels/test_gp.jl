@@ -99,8 +99,7 @@ println("testing GP surrogate: fitting...")
     end
 
     @testset "hyperparameters stay within their bounds" begin
-        l_min = min_pairwise_distance(gp.X)   # same bounds as default_ard_θ
-        l_max = max_pairwise_distance(gp.X)
+        l_min, l_max = lengthscale_bounds(gp.X)   # same bounds as default_ard_θ
         @test all(l_min .≤ θ_post.lengthscale .≤ l_max)
         @test 1e-9 ≤ θ_post.variance ≤ 100 * var(gp.y)
     end    
@@ -143,6 +142,49 @@ println("testing GP surrogate: predict...")
     gp_samples = predict(gp, X_new; mode=:sample, n_samples=n_samples)
     
     @test predict(gp, X_new; mode = :mean) ≈ μ
-    @test predict(gp, X_new; mode = :var)  ≈ σ²   # :var gives a variance, the 
+    @test predict(gp, X_new; mode = :var)  ≈ σ²   # :var gives a variance, the
     @test size(gp_samples) == (m, n_samples)          # m rows (points) × 5 columns (samples)
+end
+
+println("testing GP surrogate: small designs...")
+@testset "Small designs" begin
+    forrester(x) = (6x - 2)^2 * sin(12x - 4)
+
+    # n = 3 evenly spaced: the median distance equals the minimum distance, so
+    # the starting lengthscale must be pulled strictly inside its bounds
+    # n = 2: the minimum and maximum distance are equal
+    for x in ([1/6, 1/2, 5/6], [0.2, 0.8])
+        gp = GaussianProcess(DataFrame(x = x, y = forrester.(x)), :y)
+        l_min, l_max = lengthscale_bounds(gp.X)
+        @test l_min < l_max
+        @test l_min < only(gp.θ0.lengthscale) < l_max
+        fit!(gp)
+        @test predict(gp, reshape(x, :, 1); mode=:mean) ≈ forrester.(x) atol=1e-6
+    end
+end
+
+println("testing GP surrogate: scalers...")
+@testset "Scalers" begin
+    # inputs far from [0, 1], output with a large offset and scale
+    x1 = collect(range(100, 200; length=12))
+    x2 = shuffle(collect(range(-5, 5; length=12)))
+    y  = 1e3 .+ 50 .* sin.(x1 ./ 20) .+ 10 .* x2
+    data = DataFrame(x1 = x1, x2 = x2, y = y)
+    X_raw = Matrix(data[:, [:x1, :x2]])
+
+    gp = GaussianProcess(data, :y; input_scaler=MinMaxScaler, output_scaler=ZScoreScaler)
+    @test gp.scaler.input_scaler isa MinMaxScaler
+    @test all(0 .≤ gp.X .≤ 1)                   # inputs stored in scaled units
+    @test mean(gp.y) ≈ 0 atol=1e-12             # output stored in scaled units
+    @test std(gp.y) ≈ 1
+
+    fit!(gp)
+    # predict takes RAW inputs and returns RAW outputs
+    μ, σ² = predict(gp, X_raw)
+    @test μ ≈ y rtol=1e-6
+    @test all(σ² .≥ 0)
+
+    # no scaling at all must also work
+    gp_id = GaussianProcess(data, :y; output_scaler=IdentityScaler)
+    @test gp_id.y == y
 end
