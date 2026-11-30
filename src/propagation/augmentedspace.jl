@@ -61,12 +61,6 @@ n_v_dims(::PreciseSpec)  = 0
 n_v_dims(::IntervalSpec) = 1
 n_v_dims(s::HybridSpec)  = length(s.param_names)
 
-# SIMPLIFICATION: one small dispatched accessor per spec type, replacing the
-# repeated `s isa IntervalSpec ? [s.θ_L] : s.θ_L`-style branches that were
-# previously re-derived independently in build_augmented_design,
-# augmented_to_physical, augmented_to_epistemic, and build_bounds. Every
-# consumer below now goes through this single definition -- adding a new
-# spec type only requires one new method here, not four separate edits.
 epistemic_params(::PreciseSpec)   = (θ_L=Float64[], θ_U=Float64[], v_L=Float64[], v_U=Float64[])
 epistemic_params(s::IntervalSpec) = (θ_L=[s.θ_L],   θ_U=[s.θ_U],   v_L=[s.v_L],   v_U=[s.v_U])
 epistemic_params(s::HybridSpec)   = (θ_L=s.θ_L,     θ_U=s.θ_U,     v_L=s.v_L,     v_U=s.v_U)
